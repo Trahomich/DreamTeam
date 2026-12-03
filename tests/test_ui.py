@@ -4533,6 +4533,59 @@ async def test_workspace_file_upload_binary_limits_conflicts_and_raw_type(tmp_pa
         swarm.close()
 
 
+@needs_node
+def test_download_file_ui_link_keeps_session_base_and_escapes_path():
+    out = run_js(r"""
+      app.S.lang = "en";
+      el("file-content"); el("file-md");
+      el("file-download", { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; } });
+      el("file-mode", { textContent: "" });
+      app.S.openFile = "docs/raw data.bin";
+      app.S.fileText = "plain";
+      app.renderFileContent();
+      out.href = elements["file-download"].href;
+      out.download = elements["file-download"].getAttribute("download");
+      out.hidden = elements["file-download"].classList.contains("hidden");
+      out.helper = app.fileDownloadUrl("a/+.bin");
+    """, pre=r"""
+      globalThis.location = { pathname: "/s/abc/" };
+      globalThis.HIGHLIGHT = { render: (text) => text, language: () => "" };
+    """)
+    assert out["href"] == "/s/abc/api/files/download?path=docs%2Fraw%20data.bin"
+    assert out["download"] == "raw data.bin" and out["hidden"] is False
+    assert out["helper"] == "/s/abc/api/files/download?path=a%2F%2B.bin"
+
+
+async def test_workspace_file_download_binary_and_path_refusals(tmp_path):
+    swarm = make_swarm(tmp_path)
+    await swarm.workspace.init()
+    try:
+        root = swarm.workspace.root
+        (root / "docs").mkdir()
+        raw = b"\x00\xff\r\n\x80binary"
+        (root / "docs/raw.bin").write_bytes(raw)
+        outside = tmp_path / "outside-secret"
+        outside.write_bytes(b"do-not-leak")
+        try:
+            (root / "link").symlink_to(outside)
+            os.link(outside, root / "hardlink")
+        except OSError:
+            pass
+        with TestClient(create_app(swarm), base_url="http://127.0.0.1:8765") as client:
+            response = client.get("/api/files/download?path=docs/raw.bin")
+            assert response.status_code == 200 and response.content == raw
+            assert response.headers["content-type"].startswith("application/octet-stream")
+            assert response.headers["cache-control"] == "no-store"
+            assert response.headers["content-disposition"].startswith("attachment;")
+            assert "raw.bin" in response.headers["content-disposition"]
+            for path in (".", "missing", ".git/config", "../outside-secret", "link", "hardlink"):
+                refused = client.get(f"/api/files/download?path={path}")
+                assert refused.status_code == 404, (path, refused.status_code)
+                assert b"do-not-leak" not in refused.content
+    finally:
+        swarm.close()
+
+
 # ------------------------------------------------------------------------------------------------ API contract
 def make_swarm(tmp_path: Path) -> Swarm:
     raw: dict[str, Any] = {
