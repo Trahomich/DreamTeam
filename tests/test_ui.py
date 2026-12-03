@@ -4463,6 +4463,76 @@ def test_pwa_routes_in_standalone_board(tmp_path):
         swarm.close()
 
 
+@needs_node
+def test_upload_file_ui_uses_current_directory_and_refreshes():
+    out = run_js(r"""
+      el("file-upload", { disabled: false });
+      el("file-upload-input", { value: "chosen" });
+      app.S.lang = "en";
+      app.S.fileDir = "docs/sub";
+      const file = { name: "raw data.bin", bytes: [0, 255, 1] };
+      await app.uploadFile(file);
+      out.calls = uploadCalls;
+      out.disabled = elements["file-upload"].disabled;
+      out.inputCleared = elements["file-upload-input"].value === "";
+      out.buttonText = elements["file-upload"].textContent;
+    """, pre=r"""
+      globalThis.location = { pathname: "/s/abc/" };
+      const uploadCalls = [];
+      globalThis.fetch = async (url, options) => {
+        uploadCalls.push({ url, method: options && options.method || "GET", body: options && options.body });
+        if (options && options.method === "POST") return { ok: true, status: 201,
+          json: async () => ({ path: "docs/sub/raw data.bin", size: 3 }), text: async () => "" };
+        return { ok: true, status: 200, json: async () => ({ entries: [] }), text: async () => "" };
+      };
+    """)
+    post = next(call for call in out["calls"] if call["method"] == "POST")
+    assert post["url"].startswith("/s/abc/api/files/upload?")
+    assert "path=docs%2Fsub" in post["url"] and "filename=raw+data.bin" in post["url"]
+    assert post["body"] == {"name": "raw data.bin", "bytes": [0, 255, 1]}
+    assert out["calls"][-1]["url"] == "/s/abc/api/files?path=docs%2Fsub"
+    assert out["disabled"] is False and out["inputCleared"] is True
+    assert out["buttonText"] == "Upload file"
+
+
+async def test_workspace_file_upload_binary_limits_conflicts_and_raw_type(tmp_path):
+    swarm = make_swarm(tmp_path)
+    swarm.config = dataclasses.replace(
+        swarm.config, workspace=dataclasses.replace(swarm.config.workspace, copy_max_mb=1))
+    await swarm.workspace.init()
+    try:
+        (swarm.workspace.root / "docs").mkdir()
+        with TestClient(create_app(swarm), base_url="http://127.0.0.1:8765") as client:
+            raw = b"\x00\xff\r\n\x80binary"
+            response = client.post("/api/files/upload?path=docs&filename=raw.bin", content=raw,
+                                   headers={"content-type": "application/octet-stream"})
+            assert response.status_code == 201, response.text
+            assert response.json() == {"path": "docs/raw.bin", "size": len(raw)}
+            assert (swarm.workspace.root / "docs/raw.bin").read_bytes() == raw
+            assert client.post("/api/files/upload?path=docs&filename=raw.bin", content=b"new",
+                               headers={"content-type": "application/octet-stream"}).status_code == 409
+            assert (swarm.workspace.root / "docs/raw.bin").read_bytes() == raw
+            empty = client.post("/api/files/upload?path=.&filename=empty", content=b"",
+                                headers={"content-type": "application/octet-stream"})
+            assert empty.status_code == 201 and empty.json()["size"] == 0
+            assert (swarm.workspace.root / "empty").read_bytes() == b""
+            too_big = client.post("/api/files/upload?path=.&filename=huge", content=b"x" * (2 ** 20 + 1),
+                                  headers={"content-type": "application/octet-stream"})
+            assert too_big.status_code == 413 and not (swarm.workspace.root / "huge").exists()
+            for name in ("../escape", "a/b", ".git", " "):
+                refused = client.post(f"/api/files/upload?path=.&filename={name}", content=b"x",
+                                      headers={"content-type": "application/octet-stream"})
+                assert refused.status_code in (400, 404)
+            assert client.post("/api/files/upload?path=.&filename=json", content=b"{}",
+                               headers={"content-type": "application/json"}).status_code == 415
+            assert client.post("/api/files/upload/?path=.&filename=lookalike", content=b"x",
+                               headers={"content-type": "application/octet-stream"}).status_code == 415
+            events = swarm.bus.recent(types=("file.changed",))
+            assert any(event["data"]["path"] == "docs/raw.bin" for event in events)
+    finally:
+        swarm.close()
+
+
 # ------------------------------------------------------------------------------------------------ API contract
 def make_swarm(tmp_path: Path) -> Swarm:
     raw: dict[str, Any] = {
