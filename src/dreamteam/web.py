@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import html
 import ipaddress
 import logging
 import os
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, PlainTextResponse
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -223,6 +224,49 @@ class GuardMiddleware:
         query = urllib.parse.parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
         return next((v for k, v in query if k == hubauth.QUERY_PARAM and hubauth.matches(v, self.digest or "")), None)
 
+    @staticmethod
+    def _wants_token_form(scope, headers: Mapping[str, str]) -> bool:
+        """Only an HTML navigation gets the key form; machine clients and downloadable assets keep plain 401s."""
+        if scope["type"] != "http" or scope.get("method") not in ("GET", "HEAD"):
+            return False
+        if "text/html" not in headers.get("accept", "").lower():
+            return False
+        path = scope.get("path", "")
+        match = re.match(r"^/s/[a-z0-9][a-z0-9-]{0,63}(/.*)?$", path)
+        rest = (match.group(1) if match else path) or "/"
+        if rest in ("/api", "/static", "/mcp", "/manifest.webmanifest", "/sw.js"):
+            return False
+        return not rest.startswith(("/api/", "/static/", "/mcp/"))
+
+    @staticmethod
+    async def _token_form(scope, receive, send) -> None:
+        raw = scope.get("raw_path")
+        path = (urllib.parse.quote(raw.decode("latin-1"), safe="/%:@!$&'()*+,;=-._~", encoding="latin-1") if raw
+                else urllib.parse.quote(scope.get("path") or "/"))
+        action = html.escape("/" + path.lstrip("/"), quote=True)
+        body = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamTeam — hub key</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;
+background:#0b0b0d;color:#ebe9e6;font:16px/1.5 system-ui,sans-serif}}main{{width:min(92vw,26rem);padding:2rem;
+box-sizing:border-box}}h1{{color:#e8916f}}label{{display:block;margin:1.5rem 0 .4rem}}input{{width:100%;
+box-sizing:border-box;padding:.7rem;background:#19191e;color:#ebe9e6;border:1px solid #55555f;border-radius:.4rem}}
+button{{margin-top:1rem;padding:.7rem 1.2rem;background:#d97757;color:#111;border:0;border-radius:.4rem;cursor:pointer}}
+.hint{{color:#aaaab2;font-size:.9rem}}</style></head><body><main><h1>DreamTeam</h1>
+<p>Enter the hub key to open this page.</p><p lang="ru">Введите ключ хаба, чтобы открыть эту страницу.</p>
+<form method="get" action="{action}"><label for="hub-token">Hub key / Ключ хаба</label>
+<input id="hub-token" name="token" type="password" required autocomplete="current-password" autofocus>
+<button type="submit">Open / Открыть</button></form>
+<p class="hint">The key is used only to set the existing HttpOnly session cookie.<br>
+<span lang="ru">Ключ используется только для установки существующей HttpOnly-cookie сессии.</span></p>
+</main></body></html>"""
+        response = HTMLResponse(body, status_code=401, headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "WWW-Authenticate": BEARER_REALM,
+            "Content-Security-Policy": ("default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; "
+                                        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+            "X-Content-Type-Options": "nosniff",
+        })
+        await response(scope, receive, send)
+
     async def _token_cookie(self, scope, receive, send) -> None:
         """A board URL with the right `?token=`: the cookie (the token the URL brought: the hub has only its digest),
         and the same URL without it (never in the history)."""
@@ -347,8 +391,11 @@ class GuardMiddleware:
                 await self._answer(scope, receive, send, "Forbidden origin", 403, "forbidden_origin", api=False)
                 return
             if self.digest is not None and credential is None:   # (every peer: the hub's own loopback too)
-                await self._answer(scope, receive, send, TOKEN_TEXT, 401, "token_required", api=False,
-                                   headers={"WWW-Authenticate": BEARER_REALM})
+                if self._wants_token_form(scope, headers):
+                    await self._token_form(scope, receive, send)
+                else:
+                    await self._answer(scope, receive, send, TOKEN_TEXT, 401, "token_required", api=False,
+                                       headers={"WWW-Authenticate": BEARER_REALM})
                 return
             if credential == "query":
                 await self._token_cookie(scope, receive, send)
@@ -358,6 +405,20 @@ class GuardMiddleware:
                 await self._answer(scope, receive, send, wrong_type, 415, "unsupported_media_type", api=False)
                 return
         await self.app(scope, receive, send)
+
+
+def pwa_routes() -> list[Route]:
+    """The install metadata and service worker, at the origin root in both the standalone board and the launcher."""
+
+    async def manifest(request: Request):
+        return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json",
+                            headers={"Cache-Control": "no-cache"})
+
+    async def service_worker(request: Request):
+        return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
+                            headers={"Cache-Control": "no-cache"})
+
+    return [Route("/manifest.webmanifest", manifest), Route("/sw.js", service_worker)]
 
 
 class UIStaticFiles(StaticFiles):
@@ -772,6 +833,7 @@ def create_app(swarm: "Swarm", host: str = "127.0.0.1", *,
         WebSocketRoute("/ws", ws_endpoint),
         Route("/mcp", endpoint),
         Route("/mcp/", endpoint),
+        *pwa_routes(),
         Mount("/static", UIStaticFiles(directory=STATIC_DIR, check_dir=False), name="static"),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)

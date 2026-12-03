@@ -37,7 +37,7 @@ from .skill_deps import EnvManager
 from .skills import SkillError
 from .web import (
     GRACEFUL_SECONDS, STATIC_DIR, GuardMiddleware, HubServer, UIStaticFiles, check_hub_token, create_app,
-    env_allowed_hosts, hub_server_config, is_api_path, public_base, skill_routes,
+    env_allowed_hosts, hub_server_config, is_api_path, public_base, pwa_routes, skill_routes,
 )
 
 if TYPE_CHECKING:
@@ -706,6 +706,7 @@ def create_launcher_app(manager: "SessionManager", host: str = "127.0.0.1") -> G
         WebSocketRoute("/ws", ws_endpoint),
         Route("/mcp", endpoint),
         Route("/mcp/", endpoint),
+        *pwa_routes(),
         Mount("/static", UIStaticFiles(directory=STATIC_DIR, check_dir=False), name="static"),
     ]
     inner = Starlette(routes=routes, lifespan=lifespan)

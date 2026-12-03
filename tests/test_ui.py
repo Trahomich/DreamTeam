@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from starlette.testclient import TestClient
 
 import dreamteam
 from dreamteam import jobs as jobs_module
@@ -35,6 +36,7 @@ from dreamteam.llm.scripted import ScriptedLLM
 from dreamteam.models import USER, AgentStatus, Status
 from dreamteam.sessions import STOP_REASONS as SESSION_STOP_REASONS
 from dreamteam.swarm import Swarm
+from dreamteam.web import create_app
 from helpers.stacks import EXPECTED_CARDS, STACK_TASKS
 
 STATIC = Path(dreamteam.__file__).parent / "static"
@@ -4377,6 +4379,88 @@ def test_syntax_colours_are_readable_on_every_code_background():
                 if ratio < 4.5:
                     low.append((name, sname, k, round(ratio, 2)))
     assert low == []
+
+
+@needs_node
+def test_pwa_registers_origin_worker_and_caches_only_versioned_static_assets():
+    out = run_js(r"""
+      require(staticDir + "/pwa.js");
+      pwaListeners.load();
+      await Promise.resolve();
+      out.registration = pwaRegistrations;
+
+      require(staticDir + "/sw.js");
+      let install;
+      swListeners.install({ waitUntil: (promise) => { install = promise; } });
+      await install;
+      out.cached = pwaCached;
+      let activate;
+      swListeners.activate({ waitUntil: (promise) => { activate = promise; } });
+      await activate;
+      out.deleted = pwaDeleted;
+      out.claimed = pwaClaimed;
+
+      let navigation;
+      globalThis.fetch = async () => { throw new Error("offline"); };
+      swListeners.fetch({ request: { method: "GET", mode: "navigate", url: "http://127.0.0.1:8765/s/private/" },
+                          respondWith: (promise) => { navigation = promise; } });
+      out.offlineFallback = await navigation;
+      let intercepted = [];
+      for (const request of [
+        { method: "GET", mode: "cors", url: "http://127.0.0.1:8765/api/files?path=secret" },
+        { method: "POST", mode: "same-origin", url: "http://127.0.0.1:8765/static/app.js" },
+        { method: "GET", mode: "cors", url: "https://example.com/static/app.js" },
+      ]) swListeners.fetch({ request, respondWith: () => intercepted.push(request.url) });
+      out.intercepted = intercepted;
+    """, pre=r"""
+      const pwaListeners = {}, swListeners = {}, pwaRegistrations = [], pwaCached = [], pwaDeleted = [], pwaClaimed = [];
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value:
+        { serviceWorker: { register: async (url, options) => pwaRegistrations.push({url, options}) } } });
+      globalThis.addEventListener = (name, fn) => { pwaListeners[name] = fn; };
+      globalThis.self = { location: { origin: "http://127.0.0.1:8765" },
+                          clients: { claim: async () => pwaClaimed.push(true) },
+                          addEventListener: (name, fn) => { swListeners[name] = fn; } };
+      const pwaCache = { addAll: async (urls) => pwaCached.push(...urls),
+                         match: async (key) => key.includes("offline.html") ? { offline: key } : null };
+      globalThis.caches = { open: async () => pwaCache, keys: async () => ["dreamteam-static-old", "other-cache"],
+                            delete: async (key) => { pwaDeleted.push(key); return true; },
+                            match: (key) => pwaCache.match(key) };
+    """)
+    assert out["registration"] == [{"url": "/sw.js", "options": {"scope": "/"}}]
+    assert out["cached"] and all(
+        url.startswith("/static/") and url.endswith("?v=1") for url in out["cached"])
+    assert not any(url.startswith(("/api/", "/s/")) for url in out["cached"])
+    assert out["deleted"] == ["dreamteam-static-old"]
+    assert out["claimed"] == [True]
+    assert out["offlineFallback"] == {"offline": "/static/offline.html?v=1"}
+    assert out["intercepted"] == []
+
+
+def test_pwa_routes_in_standalone_board(tmp_path):
+    swarm = make_swarm(tmp_path)
+    try:
+        with TestClient(create_app(swarm), base_url="http://127.0.0.1:8765") as client:
+            manifest = client.get("/manifest.webmanifest")
+            assert manifest.status_code == 200
+            assert manifest.headers["content-type"].startswith("application/manifest+json")
+            assert manifest.headers["cache-control"] == "no-cache"
+            assert manifest.json()["start_url"] == manifest.json()["scope"] == "/"
+            assert manifest.json()["display"] == "standalone"
+            assert {icon["sizes"] for icon in manifest.json()["icons"]} == {"192x192", "512x512"}
+            worker = client.get("/sw.js")
+            assert worker.status_code == 200 and worker.headers["cache-control"] == "no-cache"
+            assert worker.headers["content-type"].startswith("application/javascript")
+            page = client.get("/")
+            assert '<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">' in page.text
+            assert '<meta name="theme-color" content="#0b0b0d">' in page.text
+            assert '<script src="/static/pwa.js"></script>' in page.text
+            for size in (192, 512):
+                icon = client.get(f"/static/pwa-{size}.png")
+                assert icon.status_code == 200 and icon.content.startswith(b"\x89PNG\r\n\x1a\n")
+                assert int.from_bytes(icon.content[16:20], "big") == size
+                assert int.from_bytes(icon.content[20:24], "big") == size
+    finally:
+        swarm.close()
 
 
 # ------------------------------------------------------------------------------------------------ API contract
