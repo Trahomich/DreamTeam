@@ -75,6 +75,25 @@ def test_pwa_routes_in_launcher(client):
     assert client.get("/static/offline.html").status_code == 200
 
 
+def test_session_file_upload_raw_path(client):
+    created = _post(client, "/api/sessions", {"title": "Upload", "goal": "Upload", "description": ""})
+    sid = created.json()["session"]["id"]
+    response = client.post(f"/s/{sid}/api/files/upload?path=.&filename=raw.bin", content=b"\x00\xff",
+                           headers={"content-type": "application/octet-stream"})
+    assert response.status_code == 201, response.text
+    assert response.json()["size"] == 2
+    assert client.post(f"/s/{sid}/api/files/upload/?path=.&filename=nope", content=b"x",
+                       headers={"content-type": "application/octet-stream"}).status_code == 415
+    assert client.post(f"/s/{sid}/api/files/upload?path=.&filename=json", content=b"{}",
+                       headers={"content-type": "application/json"}).status_code == 415
+    root = client.manager.swarms[sid].workspace.root
+    assert _post(client, f"/api/sessions/{sid}/stop", {}).status_code == 200
+    stopped = client.post(f"/s/{sid}/api/files/upload?path=.&filename=stopped.bin", content=b"no",
+                          headers={"content-type": "application/octet-stream"})
+    assert stopped.status_code == 409 and not (root / "stopped.bin").exists()
+    assert client.get(f"/s/{sid}/api/files/download?path=raw.bin").content == b"\x00\xff"
+
+
 def test_sessions_rest_and_session_routing(client):
     c = client
     assert c.get("/api/hub").json()["mode"] == "launcher"
