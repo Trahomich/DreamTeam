@@ -94,6 +94,19 @@ def test_session_file_upload_raw_path(client):
     assert client.get(f"/s/{sid}/api/files/download?path=raw.bin").content == b"\x00\xff"
 
 
+def test_session_file_download_raw_bytes(client):
+    created = _post(client, "/api/sessions", {"title": "Download", "goal": "Download", "description": ""})
+    sid = created.json()["session"]["id"]
+    uploaded = client.post(f"/s/{sid}/api/files/upload?path=.&filename=raw.bin", content=b"\x00\xff\x80",
+                           headers={"content-type": "application/octet-stream"})
+    assert uploaded.status_code == 201, uploaded.text
+    response = client.get(f"/s/{sid}/api/files/download?path=raw.bin")
+    assert response.status_code == 200 and response.content == b"\x00\xff\x80"
+    assert response.headers["content-type"].startswith("application/octet-stream")
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["content-disposition"].startswith("attachment;")
+
+
 def test_sessions_rest_and_session_routing(client):
     c = client
     assert c.get("/api/hub").json()["mode"] == "launcher"

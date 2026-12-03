@@ -10,6 +10,7 @@ import ipaddress
 import logging
 import os
 import re
+import stat
 import time
 import urllib.parse
 from pathlib import Path
@@ -772,6 +773,17 @@ def create_app(swarm: "Swarm", host: str = "127.0.0.1", *,
         except ToolError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
 
+    async def download_file(request: Request):
+        try:
+            target = swarm.workspace.resolve(request.query_params.get("path") or ".")
+            info = target.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise ToolError("The download path is not a regular, single-linked workspace file.")
+            return FileResponse(target, media_type="application/octet-stream", filename=target.name,
+                                content_disposition_type="attachment", headers={"Cache-Control": "no-store"})
+        except (ToolError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+
     async def upload_file(request: Request):
         filename = request.query_params.get("filename") or ""
         if (not filename or filename in (".", "..") or filename != filename.strip()
@@ -854,6 +866,7 @@ def create_app(swarm: "Swarm", host: str = "127.0.0.1", *,
         Route("/api/agents/{name}/activity", activity),
         Route("/api/files", files),
         Route(FILES_UPLOAD_PATH, upload_file, methods=["POST"]),
+        Route("/api/files/download", download_file),
         Route("/api/act/{tool}", act, methods=["POST"]),
         *skill_routes(lambda: swarm.config, lambda request: swarm.workspace.root, via="act", swarm=swarm,
                       changed=on_library_change),
