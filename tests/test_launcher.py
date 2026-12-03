@@ -61,6 +61,20 @@ def _post(c, path, body):
     return c.post(path, content=json.dumps(body), headers={"content-type": "application/json"})
 
 
+def test_pwa_routes_in_launcher(client):
+    manifest = client.get("/manifest.webmanifest")
+    assert manifest.status_code == 200 and manifest.headers["cache-control"] == "no-cache"
+    assert manifest.json()["start_url"] == manifest.json()["scope"] == "/"
+    worker = client.get("/sw.js")
+    assert worker.status_code == 200 and worker.headers["cache-control"] == "no-cache"
+    assert "application/javascript" in worker.headers["content-type"]
+    page = client.get("/")
+    assert '<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">' in page.text
+    assert '<meta name="theme-color" content="#0b0b0d">' in page.text
+    assert '<script src="/static/pwa.js"></script>' in page.text
+    assert client.get("/static/offline.html").status_code == 200
+
+
 def test_sessions_rest_and_session_routing(client):
     c = client
     assert c.get("/api/hub").json()["mode"] == "launcher"
